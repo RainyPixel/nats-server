@@ -19,6 +19,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -914,6 +915,61 @@ func TestQueueSubscribePermissions(t *testing.T) {
 		want    string
 	}{
 		{
+			name:    "wildcard cannot widen one reply token",
+			perms:   &SubjectPermission{Allow: []string{"host.reply.*"}},
+			subject: "host.reply.>",
+			want:    "-ERR 'Permissions Violation for Subscription to \"host.reply.>\"'\r\n",
+		},
+		{
+			name:    "queue wildcard cannot widen one reply token",
+			perms:   &SubjectPermission{Allow: []string{"host.reply.* workers"}},
+			subject: "host.reply.>", queue: "workers",
+			want: "-ERR 'Permissions Violation for Subscription to \"host.reply.>\" using queue \"workers\"'\r\n",
+		},
+		{
+			name:    "wildcard reply grant permits exact wildcard",
+			perms:   &SubjectPermission{Allow: []string{"host.reply.*"}},
+			subject: "host.reply.*", want: "+OK\r\n",
+		},
+		{
+			name:    "full wildcard grant permits narrower wildcard",
+			perms:   &SubjectPermission{Allow: []string{"host.>"}},
+			subject: "host.reply.*", want: "+OK\r\n",
+		},
+		{
+			name:    "full wildcard grant permits equal wildcard",
+			perms:   &SubjectPermission{Allow: []string{"host.>"}},
+			subject: "host.>", want: "+OK\r\n",
+		},
+		{
+			name:    "literal reply grant cannot be widened to wildcard",
+			perms:   &SubjectPermission{Allow: []string{"host.reply.nonce"}},
+			subject: "host.reply.*",
+			want:    "-ERR 'Permissions Violation for Subscription to \"host.reply.*\"'\r\n",
+		},
+		{
+			name:    "reply grant rejects extra nonce token",
+			perms:   &SubjectPermission{Allow: []string{"host.reply.*"}},
+			subject: "host.reply.*.*",
+			want:    "-ERR 'Permissions Violation for Subscription to \"host.reply.*.*\"'\r\n",
+		},
+		{
+			name:    "queue grant requires subject and group on same rule",
+			perms:   &SubjectPermission{Allow: []string{"host.reply.* workers", "host.> auditors"}},
+			subject: "host.reply.>", queue: "workers",
+			want: "-ERR 'Permissions Violation for Subscription to \"host.reply.>\" using queue \"workers\"'\r\n",
+		},
+		{
+			name:    "same queue may use broader subject grant",
+			perms:   &SubjectPermission{Allow: []string{"host.reply.* workers", "host.> workers"}},
+			subject: "host.reply.>", queue: "workers", want: "+OK\r\n",
+		},
+		{
+			name:    "queue wildcard name remains literal before pattern matching",
+			perms:   &SubjectPermission{Allow: []string{"host.reply.* work.*"}},
+			subject: "host.reply.*", queue: "work.*", want: "+OK\r\n",
+		},
+		{
 			name:    "plain subscription on foo",
 			perms:   &SubjectPermission{Allow: []string{"foo"}},
 			subject: "foo",
@@ -1054,6 +1110,75 @@ func TestQueueSubscribePermissions(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestClientWildcardSubscribeCannotDeliverOutsideGrant(t *testing.T) {
+	opts := DefaultOptions()
+	opts.Users = []*User{
+		{Username: "node", Password: "pass", Permissions: &Permissions{
+			Subscribe: &SubjectPermission{Allow: []string{"host.reply.*"}},
+		}},
+		{Username: "publisher", Password: "pass"},
+	}
+	s := RunServer(opts)
+	defer s.Shutdown()
+	denials := make(chan error, 1)
+	node := natsConnect(t, s.ClientURL(), nats.UserInfo("node", "pass"),
+		nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
+			if errors.Is(err, nats.ErrPermissionViolation) {
+				denials <- err
+			}
+		}))
+	defer node.Close()
+	publisher := natsConnect(t, s.ClientURL(), nats.UserInfo("publisher", "pass"))
+	defer publisher.Close()
+	allowed := natsSubSync(t, node, "host.reply.control")
+	natsFlush(t, node)
+	natsPub(t, publisher, "host.reply.control", []byte("before"))
+	natsFlush(t, publisher)
+	require_Equal(t, string(natsNexMsg(t, allowed, time.Second).Data), "before")
+
+	broad := natsSubSync(t, node, "host.reply.>")
+	natsFlush(t, node)
+	select {
+	case err := <-denials:
+		require_True(t, strings.Contains(err.Error(), `Subscription to "`+broad.Subject+`"`))
+	case <-time.After(time.Second):
+		t.Fatal("broker accepted wildcard outside the allowed subscription scope")
+	}
+	natsPub(t, publisher, "host.reply.forbidden.extra", []byte("forbidden"))
+	natsPub(t, publisher, "host.reply.control", []byte("after"))
+	natsFlush(t, publisher)
+	require_Equal(t, string(natsNexMsg(t, allowed, time.Second).Data), "after")
+	msg, err := broad.NextMsg(100 * time.Millisecond)
+	require_Error(t, err)
+	require_True(t, msg == nil)
+}
+
+func TestClientWildcardSubscribePermissionRefresh(t *testing.T) {
+	c := &client{kind: CLIENT}
+	set := func(allow ...string) {
+		c.setPermissions(&Permissions{Subscribe: &SubjectPermission{Allow: allow}})
+	}
+	set("host.reply.*", "host.reply.* workers")
+	for i := 0; i < 3; i++ {
+		require_True(t, c.canSubscribe("host.reply.nonce"))
+		require_True(t, c.canSubscribe("host.reply.*", "workers"))
+		require_False(t, c.canSubscribe("host.reply.>"))
+		require_False(t, c.canSubscribe("host.reply.>", "workers"))
+	}
+	set("host.reply.>", "host.reply.> workers")
+	require_True(t, c.canSubscribe("host.reply.>"))
+	require_True(t, c.canSubscribe("host.reply.>", "workers"))
+	set("host.reply.*", "host.reply.* workers")
+	require_False(t, c.canSubscribe("host.reply.>"))
+	require_False(t, c.canSubscribe("host.reply.>", "workers"))
+	require_True(t, c.canSubscribe("host.reply.nonce", "workers"))
+
+	c.kind = LEAF
+	require_True(t, c.canSubscribe("host.reply.>"))
+	c.kind = ROUTER
+	require_True(t, c.canExport("host.reply.>"))
 }
 
 func TestClientSubscribeDenyWildcardOverlapBlocksDelivery(t *testing.T) {

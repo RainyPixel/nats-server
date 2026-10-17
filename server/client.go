@@ -3388,10 +3388,35 @@ func (c *client) canSubscribeInternal(subject string, optQueue ...string) bool {
 	// Check allow list. If no allow list that means all are allowed. Deny can overrule.
 	if checkAllow && c.perms.sub.allow != nil {
 		r := c.perms.sub.allow.Match(subject)
+		wildcard := c.kind == CLIENT && subjectHasWildcard(subject)
 		allowed = len(r.psubs) > 0
+		if wildcard {
+			// Match treats wildcard tokens as literals; require scope containment.
+			allowed = false
+			for _, sub := range r.psubs {
+				if subjectIsSubsetMatch(subject, string(sub.subject)) {
+					allowed = true
+					break
+				}
+			}
+		}
 		if queue != _EMPTY_ && len(r.qsubs) > 0 {
 			// If the queue appears in the allow list, then DO allow.
 			allowed = queueMatches(queue, r.qsubs)
+			if allowed && wildcard {
+				allowed = false
+				for _, subs := range r.qsubs {
+					for _, sub := range subs {
+						if subjectIsSubsetMatch(subject, string(sub.subject)) && queueMatches(queue, [][]*subscription{{sub}}) {
+							allowed = true
+							break
+						}
+					}
+					if allowed {
+						break
+					}
+				}
+			}
 		}
 		// Leafnodes operate slightly differently in that they allow broader scoped subjects.
 		// They will prune based on publish perms before sending to a leafnode client.
