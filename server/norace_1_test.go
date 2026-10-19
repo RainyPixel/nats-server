@@ -3501,7 +3501,8 @@ func TestNoRaceJetStreamClusterMemoryStreamConsumerRaftGrowth(t *testing.T) {
 		t.Fatalf("Error looking up consumer %q", "q1")
 	}
 	node := o.raftNode().(*raft)
-	checkFor(t, 10*time.Second, 100*time.Millisecond, func() error {
+	// Higher than 10s for minSnapDelta.
+	checkFor(t, 30*time.Second, 100*time.Millisecond, func() error {
 		if ms := node.wal.(*memStore); ms.State().Msgs > 8192 {
 			return fmt.Errorf("Did not compact the raft memory WAL")
 		}
@@ -5611,38 +5612,56 @@ func TestNoRaceJetStreamFileStoreLargeKVAccessTiming(t *testing.T) {
 	first := fmt.Sprintf(tmpl, 1)
 	last := fmt.Sprintf(tmpl, nkeys)
 
-	start := time.Now()
-	sm, err := fs.LoadLastMsg(last, nil)
-	require_NoError(t, err)
-	base := time.Since(start)
-
-	if !bytes.Equal(sm.msg, val) {
-		t.Fatalf("Retrieved value did not match")
+	// Timings are sensitive to machine load and IO, so allow a few attempts.
+	attempt := func(measure func() error) {
+		t.Helper()
+		var err error
+		for range 5 {
+			if err = measure(); err == nil {
+				return
+			}
+		}
+		t.Fatal(err)
 	}
 
-	start = time.Now()
-	_, err = fs.LoadLastMsg(first, nil)
-	require_NoError(t, err)
-	slow := time.Since(start)
+	attempt(func() error {
+		start := time.Now()
+		sm, err := fs.LoadLastMsg(last, nil)
+		require_NoError(t, err)
+		base := time.Since(start)
 
-	if base > 100*time.Microsecond || slow > 200*time.Microsecond {
-		t.Fatalf("Took too long to look up first key vs last: %v vs %v", base, slow)
-	}
+		if !bytes.Equal(sm.msg, val) {
+			t.Fatalf("Retrieved value did not match")
+		}
+
+		start = time.Now()
+		_, err = fs.LoadLastMsg(first, nil)
+		require_NoError(t, err)
+		slow := time.Since(start)
+
+		if base > 100*time.Microsecond || slow > 200*time.Microsecond {
+			return fmt.Errorf("Took too long to look up first key vs last: %v vs %v", base, slow)
+		}
+		return nil
+	})
 
 	// time first seq lookup for both as well.
 	// Base will be first in this case.
-	fs.mu.Lock()
-	start = time.Now()
-	fs.firstSeqForSubj(first)
-	base = time.Since(start)
-	start = time.Now()
-	fs.firstSeqForSubj(last)
-	slow = time.Since(start)
-	fs.mu.Unlock()
+	attempt(func() error {
+		fs.mu.Lock()
+		start := time.Now()
+		fs.firstSeqForSubj(first)
+		base := time.Since(start)
+		start = time.Now()
+		fs.firstSeqForSubj(last)
+		slow := time.Since(start)
+		fs.mu.Unlock()
 
-	if base > 100*time.Microsecond || slow > 200*time.Microsecond {
-		t.Fatalf("Took too long to look up last key by subject vs first: %v vs %v", base, slow)
-	}
+		if base > 100*time.Microsecond || slow > 200*time.Microsecond {
+			return fmt.Errorf("Took too long to look up last key by subject vs first: %v vs %v", base, slow)
+		}
+		return nil
+	})
 }
 
 func TestNoRaceJetStreamKVLock(t *testing.T) {
@@ -7756,7 +7775,7 @@ func TestNoRaceJetStreamClusterUnbalancedInterestMultipleConsumers(t *testing.T)
 	})
 
 	numToSend := 1000
-	for i := 0; i < numToSend; i++ {
+	for range numToSend {
 		_, err := js.PublishAsync("EV.NEW", nil)
 		require_NoError(t, err)
 	}
@@ -7766,6 +7785,18 @@ func TestNoRaceJetStreamClusterUnbalancedInterestMultipleConsumers(t *testing.T)
 		t.Fatalf("Did not receive completion signal")
 	}
 
+	// Wait for the consumer leader to have received all messages.
+	checkFor(t, 2*time.Second, 100*time.Millisecond, func() error {
+		ci, err := js.ConsumerInfo("EVENTS", "D")
+		if err != nil {
+			return err
+		}
+		if ci.NumPending != uint64(numToSend) {
+			return fmt.Errorf("expected %d pending, got %d", numToSend, ci.NumPending)
+		}
+		return nil
+	})
+
 	// Now make sure we can pull messages since we have not acked.
 	// The bug is that the acks arrive on S1 faster then the messages but we want to
 	// make sure we do not remove prematurely.
@@ -7773,7 +7804,7 @@ func TestNoRaceJetStreamClusterUnbalancedInterestMultipleConsumers(t *testing.T)
 	require_NoError(t, err)
 	require_Len(t, len(msgs), 100)
 	for _, m := range msgs {
-		m.AckSync()
+		require_NoError(t, m.AckSync())
 	}
 
 	ci, err := js.ConsumerInfo("EVENTS", "D")
@@ -7813,7 +7844,7 @@ func TestNoRaceJetStreamClusterUnbalancedInterestMultipleConsumers(t *testing.T)
 	require_NoError(t, err)
 	require_Len(t, len(msgs), 900)
 	for _, m := range msgs {
-		m.AckSync()
+		require_NoError(t, m.AckSync())
 	}
 
 	// Let acks propagate.

@@ -1651,6 +1651,7 @@ func TestLeafNodeExportPermissionsNotForSpecialSubs(t *testing.T) {
 
 	u, _ := url.Parse(fmt.Sprintf("nats://%s:%d", lo1.LeafNode.Host, lo1.LeafNode.Port))
 	lo2 := DefaultOptions()
+	lo2.Cluster.Name = "LN"
 	lo2.LeafNode.Remotes = []*RemoteLeafOpts{
 		{
 			URLs:        []*url.URL{u},
@@ -1662,11 +1663,11 @@ func TestLeafNodeExportPermissionsNotForSpecialSubs(t *testing.T) {
 
 	checkLeafNodeConnected(t, ln1)
 
-	// The deny is totally restrictive, but make sure that we still accept the $LDS, $GR and _GR_ go from LN1.
+	// The deny is totally restrictive, but make sure that we still accept the $LDS and _GR_ go from LN1.
 	checkFor(t, time.Second, 15*time.Millisecond, func() error {
-		// We should have registered the 3 subs from the accepting leafnode.
-		if n := ln2.globalAccount().TotalSubs(); n != 9 {
-			return fmt.Errorf("Expected %d subs, got %v", 9, n)
+		// We should have registered the 2 subs from the accepting leafnode.
+		if n := ln2.globalAccount().TotalSubs(); n != 8 {
+			return fmt.Errorf("Expected %d subs, got %v", 8, n)
 		}
 		return nil
 	})
@@ -6510,7 +6511,12 @@ func TestLeafNodeSignatureCB(t *testing.T) {
 	sl.Shutdown()
 	// Now check what happens if the connection is closed while in the callback.
 	blockCh := make(chan struct{})
+	inCB := make(chan struct{}, 1)
 	remote.SignatureCB = func(nonce []byte) (string, []byte, error) {
+		select {
+		case inCB <- struct{}{}:
+		default:
+		}
 		<-blockCh
 		sig, err := kp.Sign(nonce)
 		return ujwt, sig, err
@@ -6521,6 +6527,13 @@ func TestLeafNodeSignatureCB(t *testing.T) {
 	// Recreate the logger so that we are sure not to have possible previous errors
 	slog = &captureErrorLogger{errCh: make(chan string, 10)}
 	sl.SetLogger(slog, false, false)
+
+	// Wait until we're in the callback.
+	select {
+	case <-inCB:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Signature callback was not invoked")
+	}
 
 	// Get the leaf connection from the temp clients map and close it.
 	checkFor(t, time.Second, 15*time.Millisecond, func() error {
@@ -9468,8 +9481,9 @@ func TestLeafNodeSlowConsumer(t *testing.T) {
 	br := bufio.NewReader(c)
 	br.ReadLine()
 	for i := 0; i < 10; i++ {
+		// The server may already have closed us as a slow consumer.
 		if _, err := c.Write([]byte("PING\r\n")); err != nil {
-			t.Fatalf("Unexpected error writing PING: %v", err)
+			break
 		}
 	}
 	defer c.Close()
@@ -12150,28 +12164,38 @@ func TestLeafNodeConfigureWriteTimeoutPolicy(t *testing.T) {
 		"Close":   WriteTimeoutPolicyClose,
 	} {
 		t.Run(name, func(t *testing.T) {
-			o1 := testDefaultOptionsForGateway("B")
-			o1.Gateway.WriteTimeout = policy
-			s1 := runGatewayServer(o1)
+			o1 := DefaultOptions()
+			o1.LeafNode.Host = "127.0.0.1"
+			o1.LeafNode.Port = -1
+			o1.LeafNode.WriteTimeout = policy
+			s1 := RunServer(o1)
 			defer s1.Shutdown()
 
-			o2 := testGatewayOptionsFromToWithServers(t, "A", "B", s1)
-			s2 := runGatewayServer(o2)
+			s1URL, err := url.Parse(fmt.Sprintf("nats://127.0.0.1:%d", o1.LeafNode.Port))
+			require_NoError(t, err)
+			o2 := DefaultOptions()
+			o2.Cluster.Name = "leaf"
+			o2.LeafNode.Remotes = []*RemoteLeafOpts{{URLs: []*url.URL{s1URL}}}
+			o2.LeafNode.WriteTimeout = policy
+			s2 := RunServer(o2)
 			defer s2.Shutdown()
 
-			waitForOutboundGateways(t, s2, 1, time.Second)
-			waitForInboundGateways(t, s1, 1, time.Second)
-			waitForOutboundGateways(t, s1, 1, time.Second)
-
-			s1.mu.RLock()
-			defer s1.mu.RUnlock()
-
-			for _, r := range s1.leafs {
-				if policy == WriteTimeoutPolicyDefault {
-					require_Equal(t, r.out.wtp, WriteTimeoutPolicyRetry)
-				} else {
-					require_Equal(t, r.out.wtp, policy)
-				}
+			for side, s := range map[string]*Server{"accepting": s1, "soliciting": s2} {
+				t.Run(side, func(t *testing.T) {
+					checkLeafNodeConnected(t, s)
+					s.mu.RLock()
+					defer s.mu.RUnlock()
+					require_Len(t, len(s.leafs), 1)
+					for _, leaf := range s.leafs {
+						leaf.mu.Lock()
+						defer leaf.mu.Unlock()
+						if policy == WriteTimeoutPolicyDefault {
+							require_Equal(t, leaf.out.wtp, WriteTimeoutPolicyRetry)
+						} else {
+							require_Equal(t, leaf.out.wtp, policy)
+						}
+					}
+				})
 			}
 		})
 	}
@@ -12982,4 +13006,318 @@ func TestLeafNodeDialTimeoutConfigInvalid(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A shadow subscription created by a stream import delivers the import's local
+// (post-transform) subject to the leafnode; the pre-transform subject exists
+// only in the exporting account and is never sent on the wire. The leafnode's
+// publish permissions must therefore be evaluated against the post-transform
+// subject.
+func TestLeafNodePermsWithImportSubjectTransform(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		pub       string
+		delivered bool
+	}{
+		{"post transform form", `"leaf.>"`, true},
+		{"pre transform form", `"data.>"`, false},
+		{"unrelated form", `"other.>"`, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			hubConf := createConfFile(t, []byte(fmt.Sprintf(`
+				listen: 127.0.0.1:-1
+				accounts {
+				  sync_account: {
+				    users = [
+				      {user: "sync", password: "pass"}
+				      {user: "leaf-user", password: "pass", permissions: {
+				        publish = [%s]
+				      }}
+				    ]
+				  }
+				}
+				leafnodes { listen: 127.0.0.1:-1 }
+			`, test.pub)))
+			hub, hubOpts := RunServerWithConfig(hubConf)
+			defer hub.Shutdown()
+
+			leafConf := createConfFile(t, []byte(fmt.Sprintf(`
+				listen: 127.0.0.1:-1
+				accounts {
+				  local_account: {
+				    exports = [ { stream: "data.>" } ]
+				    users = [ {user: "local", password: "pass"} ]
+				  }
+				  sync_account: {
+				    imports = [
+				      { stream: { account: local_account, subject: "data.>" }, to: "leaf.data.>" }
+				    ]
+				  }
+				}
+				leafnodes {
+				  remotes = [ { url: "nats://leaf-user:pass@127.0.0.1:%d", account: "sync_account" } ]
+				}
+			`, hubOpts.LeafNode.Port)))
+			leaf, _ := RunServerWithConfig(leafConf)
+			defer leaf.Shutdown()
+
+			checkLeafNodeConnected(t, leaf)
+
+			ncHub := natsConnect(t, hub.ClientURL(), nats.UserInfo("sync", "pass"))
+			defer ncHub.Close()
+			sub := natsSubSync(t, ncHub, "leaf.>")
+			natsFlush(t, ncHub)
+
+			if test.delivered {
+				// The interest has to reach the exporting account on the leaf side.
+				checkSubInterest(t, leaf, "local_account", "data.foo", 2*time.Second)
+			} else {
+				// The hub may not even propagate the interest; give it a moment
+				// either way, the assertion below is that nothing is delivered.
+				time.Sleep(300 * time.Millisecond)
+			}
+
+			// Publish in the exporting account, on the pre-transform subject.
+			ncLeaf := natsConnect(t, leaf.ClientURL(), nats.UserInfo("local", "pass"))
+			defer ncLeaf.Close()
+			natsPub(t, ncLeaf, "data.foo", []byte("hello"))
+			natsFlush(t, ncLeaf)
+
+			if test.delivered {
+				msg := natsNexMsg(t, sub, 2*time.Second)
+				require_Equal(t, msg.Subject, "leaf.data.foo")
+			} else {
+				if msg, err := sub.NextMsg(500 * time.Millisecond); err == nil {
+					t.Fatalf("Should not have received %q", msg.Subject)
+				}
+			}
+		})
+	}
+}
+
+// Same as above, but the message is published on a gateway routed subject
+// (_GR_...). The header path transforms the complete subject, so the gateway
+// prefix ends up inside the delivered subject. The permission check has to be
+// done on that form and not on the one obtained by stripping the prefix first,
+// otherwise the leafnode authorizes a subject that differs from the one it
+// puts on the wire.
+func TestLeafNodePermsWithImportSubjectTransformGatewayRouted(t *testing.T) {
+	// Cluster hash and server hash are gwHashLen characters each, see the
+	// replyPfx built in newGateway().
+	gwPrefix := gwReplyPrefix + strings.Repeat("A", gwHashLen) + "." +
+		strings.Repeat("B", gwHashLen) + "."
+	// The import prepends "leaf." to the complete subject, so this is what the
+	// leafnode puts on the wire.
+	wireSubject := "leaf." + gwPrefix + "data.foo"
+	// Stripping the gateway prefix before applying the transform would yield
+	// this unrelated subject instead.
+	strippedSubject := "leaf.data.foo"
+
+	for _, test := range []struct {
+		name      string
+		pub       string
+		delivered bool
+	}{
+		{"wire form", wireSubject, true},
+		{"stripped form", strippedSubject, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			hubConf := createConfFile(t, fmt.Appendf(nil, `
+				listen: 127.0.0.1:-1
+				accounts {
+				  sync_account: {
+				    users = [
+				      {user: "sync", password: "pass"}
+				      {user: "leaf-user", password: "pass", permissions: {
+				        publish = [%q]
+				      }}
+				    ]
+				  }
+				}
+				leafnodes { listen: 127.0.0.1:-1 }
+			`, test.pub))
+			hub, hubOpts := RunServerWithConfig(hubConf)
+			defer hub.Shutdown()
+
+			// Export and import cover ">" so that the gateway routed subject is
+			// matched as well.
+			leafConf := createConfFile(t, fmt.Appendf(nil, `
+				listen: 127.0.0.1:-1
+				accounts {
+				  local_account: {
+				    exports = [ { stream: ">" } ]
+				    users = [ {user: "origin", password: "pass"} ]
+				  }
+				  sync_account: {
+				    imports = [
+				      { stream: { account: local_account, subject: ">" }, to: "leaf.>" }
+				    ]
+				  }
+				}
+				leafnodes {
+				  listen: 127.0.0.1:-1
+				  remotes = [ { url: "nats://leaf-user:pass@127.0.0.1:%d", account: "sync_account" } ]
+				}
+			`, hubOpts.LeafNode.Port))
+			leaf, leafOpts := RunServerWithConfig(leafConf)
+			defer leaf.Shutdown()
+
+			checkLeafNodeConnected(t, leaf)
+
+			ncHub := natsConnect(t, hub.ClientURL(), nats.UserInfo("sync", "pass"))
+			defer ncHub.Close()
+			sub := natsSubSync(t, ncHub, "leaf.>")
+			natsFlush(t, ncHub)
+
+			// The hub forwards the wildcard interest to the leafnode for both
+			// permission sets, see the ReverseMatch in canSubscribeInternal(),
+			// and relies on deliverMsg() to prune what may not be published.
+			// The shadow subscription is on ">", so any subject matches.
+			checkSubInterest(t, leaf, "local_account", "data.foo", 2*time.Second)
+
+			// A client is not allowed to publish on the gateway prefix, so
+			// inject the message over a leafnode connection instead.
+			originConn, err := net.DialTimeout("tcp",
+				net.JoinHostPort(leafOpts.LeafNode.Host, fmt.Sprintf("%d", leafOpts.LeafNode.Port)),
+				2*time.Second)
+			require_NoError(t, err)
+			defer originConn.Close()
+			if _, err := bufio.NewReader(originConn).ReadString('\n'); err != nil {
+				t.Fatalf("Error reading INFO: %v", err)
+			}
+			_, err = originConn.Write([]byte(
+				"CONNECT {\"name\":\"origin\",\"user\":\"origin\",\"pass\":\"pass\"}\r\nPING\r\n"))
+			require_NoError(t, err)
+			checkLeafNodeConnectedCount(t, leaf, 2)
+
+			// Messages the leafnode has put on the wire towards the hub, and
+			// whether that connection still exists. Both are needed below: a
+			// subject the leafnode may not publish makes the hub log a publish
+			// violation and close the connection, see leafPermViolation().
+			hubBoundMsgs := func() (int64, bool) {
+				var lns []*client
+				leaf.mu.Lock()
+				for _, ln := range leaf.leafs {
+					lns = append(lns, ln)
+				}
+				leaf.mu.Unlock()
+				for _, ln := range lns {
+					ln.mu.Lock()
+					solicited, msgs := ln.isSolicitedLeafNode(), ln.outMsgs
+					ln.mu.Unlock()
+					if solicited {
+						return msgs, true
+					}
+				}
+				return 0, false
+			}
+			before, ok := hubBoundMsgs()
+			require_True(t, ok)
+
+			_, err = fmt.Fprintf(originConn, "LMSG %s %d\r\n%s\r\n",
+				gwPrefix+"data.foo", len("hello"), "hello")
+			require_NoError(t, err)
+
+			if test.delivered {
+				msg := natsNexMsg(t, sub, 2*time.Second)
+				require_Equal(t, msg.Subject, wireSubject)
+			} else {
+				if msg, err := sub.NextMsg(500 * time.Millisecond); err == nil {
+					t.Fatalf("Should not have received %q", msg.Subject)
+				}
+				// The message must be held back by the leafnode itself, not by
+				// the hub, which would tear the connection down.
+				after, ok := hubBoundMsgs()
+				if !ok {
+					t.Fatal("Hub closed the leafnode connection, it rejected the subject the leafnode sent")
+				}
+				require_Equal(t, after, before)
+			}
+		})
+	}
+}
+
+func TestLeafNodeAccountLeafListReleasesClosedConnections(t *testing.T) {
+	o := DefaultOptions()
+	o.LeafNode.Host = "127.0.0.1"
+	o.LeafNode.Port = -1
+	hub := RunServer(o)
+	defer hub.Shutdown()
+
+	acc := hub.globalAccount()
+	checkLeafList := func(n int) {
+		t.Helper()
+		checkFor(t, 5*time.Second, 15*time.Millisecond, func() error {
+			acc.lmu.RLock()
+			defer acc.lmu.RUnlock()
+			if l := len(acc.lleafs); l != n {
+				return fmt.Errorf("expected %d leafnodes, got %d", n, l)
+			}
+			return nil
+		})
+	}
+
+	u := &url.URL{Scheme: "nats", Host: fmt.Sprintf("127.0.0.1:%d", o.LeafNode.Port)}
+	var leafs []*Server
+	for i := 0; i < 4; i++ {
+		lo := DefaultOptions()
+		lo.Cluster.Name = "edge"
+		lo.LeafNode.Remotes = []*RemoteLeafOpts{{URLs: []*url.URL{u}}}
+		l := RunServer(lo)
+		defer l.Shutdown()
+		leafs = append(leafs, l)
+		checkLeafList(i + 1)
+	}
+
+	leafs[0].Shutdown()
+	leafs[0].WaitForShutdown()
+	checkLeafList(3)
+
+	leafs[3].Shutdown()
+	leafs[3].WaitForShutdown()
+	checkLeafList(2)
+
+	acc.lmu.RLock()
+	defer acc.lmu.RUnlock()
+	for _, c := range acc.lleafs[len(acc.lleafs):cap(acc.lleafs)] {
+		require_True(t, c == nil)
+	}
+}
+
+func TestLeafNodeWSLeafzReportsWebsocket(t *testing.T) {
+	check := func(t *testing.T, s *Server, want bool) {
+		t.Helper()
+		lz, err := s.Leafz(nil)
+		require_NoError(t, err)
+		require_Equal(t, len(lz.Leafs), 1)
+		require_Equal(t, lz.Leafs[0].Websocket, want)
+	}
+
+	o := testDefaultLeafNodeWSOptions()
+	s := RunServer(o)
+	defer s.Shutdown()
+	lo := testDefaultRemoteLeafNodeWSOptions(t, o, false)
+	ln := RunServer(lo)
+	defer ln.Shutdown()
+	checkLeafNodeConnected(t, s)
+	checkLeafNodeConnected(t, ln)
+	// Both the accepting and the soliciting side know the link is websocket.
+	check(t, s, true)
+	check(t, ln, true)
+
+	o2 := DefaultOptions()
+	o2.LeafNode.Host = "127.0.0.1"
+	o2.LeafNode.Port = -1
+	s2 := RunServer(o2)
+	defer s2.Shutdown()
+	u, _ := url.Parse(fmt.Sprintf("nats://127.0.0.1:%d", s2.getOpts().LeafNode.Port))
+	lo2 := DefaultOptions()
+	lo2.Cluster.Name = "LN"
+	lo2.LeafNode.Remotes = []*RemoteLeafOpts{{URLs: []*url.URL{u}}}
+	ln2 := RunServer(lo2)
+	defer ln2.Shutdown()
+	checkLeafNodeConnected(t, s2)
+	checkLeafNodeConnected(t, ln2)
+	check(t, s2, false)
+	check(t, ln2, false)
 }

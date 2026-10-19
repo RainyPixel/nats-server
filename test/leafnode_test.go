@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -833,7 +834,7 @@ func TestLeafNodeGatewaySendsSystemEvent(t *testing.T) {
 	defer lc.Close()
 
 	// This is for our global responses since we are setting up GWs above.
-	leafSend, leafExpect := setupLeaf(t, lc, 8)
+	leafSend, leafExpect := setupLeaf(t, lc, 7)
 	leafSend("PING\r\n")
 	leafExpect(pongRe)
 
@@ -878,14 +879,14 @@ func TestLeafNodeGatewayInterestPropagation(t *testing.T) {
 	buf = infoStartRe.ReplaceAll(buf, []byte(nil))
 
 	foundFoo := false
-	for count := 0; count < 10; {
+	for count := 0; count < 9; {
 		// skip first time if we still have data (buf from above may already have some left)
 		if count != 0 || len(buf) == 0 {
 			buf = append(buf, leafExpect(anyRe)...)
 		}
 		count += len(lsubRe.FindAllSubmatch(buf, -1))
-		if count > 10 {
-			t.Fatalf("Expected %v matches, got %v (buf=%s)", 10, count, buf)
+		if count > 9 {
+			t.Fatalf("Expected %v matches, got %v (buf=%s)", 9, count, buf)
 		}
 		if strings.Contains(string(buf), "foo") {
 			foundFoo = true
@@ -937,7 +938,7 @@ func TestLeafNodeWithRouteAndGateway(t *testing.T) {
 	defer lc.Close()
 
 	// This is for our global responses since we are setting up GWs above.
-	leafSend, leafExpect := setupLeaf(t, lc, 8)
+	leafSend, leafExpect := setupLeaf(t, lc, 7)
 	leafSend("PING\r\n")
 	leafExpect(pongRe)
 
@@ -996,7 +997,7 @@ func TestLeafNodeWithGatewaysAndStaggeredStart(t *testing.T) {
 	lc := createLeafConn(t, opts.LeafNode.Host, opts.LeafNode.Port)
 	defer lc.Close()
 
-	leafSend, leafExpect := setupLeaf(t, lc, 8)
+	leafSend, leafExpect := setupLeaf(t, lc, 7)
 	leafSend("PING\r\n")
 	leafExpect(pongRe)
 
@@ -1036,7 +1037,7 @@ func TestLeafNodeWithGatewaysServerRestart(t *testing.T) {
 	lc := createLeafConn(t, opts.LeafNode.Host, opts.LeafNode.Port)
 	defer lc.Close()
 
-	leafSend, leafExpect := setupLeaf(t, lc, 8)
+	leafSend, leafExpect := setupLeaf(t, lc, 7)
 	leafSend("PING\r\n")
 	leafExpect(pongRe)
 
@@ -1070,7 +1071,7 @@ func TestLeafNodeWithGatewaysServerRestart(t *testing.T) {
 	lc = createLeafConn(t, opts.LeafNode.Host, opts.LeafNode.Port)
 	defer lc.Close()
 
-	_, leafExpect = setupLeaf(t, lc, 8)
+	_, leafExpect = setupLeaf(t, lc, 7)
 
 	// Now wait on GW solicit to fire
 	time.Sleep(500 * time.Millisecond)
@@ -1579,7 +1580,7 @@ func TestLeafNodeOperatorAndPermissions(t *testing.T) {
 	defer os.Remove(conf)
 	defer s.Shutdown()
 
-	acc, akp := createAccount(t, s)
+	_, akp := createAccount(t, s)
 	kp, _ := nkeys.CreateUser()
 	pub, _ := kp.PublicKey()
 
@@ -1669,8 +1670,22 @@ func TestLeafNodeOperatorAndPermissions(t *testing.T) {
 	}
 	leafnc.Flush()
 
-	// Make sure the interest on "bar" from "sl" server makes it to the "s" server.
-	checkSubInterest(t, s, acc.GetName(), "bar", time.Second)
+	// Make sure the interest on "bar" and "*" from "sl" server makes it to the "s" server.
+	// Can't use checkSubInterest since the local sub on "*" on "s" already matches.
+	checkFor(t, time.Second, 15*time.Millisecond, func() error {
+		leafz, err := s.Leafz(&server.LeafzOptions{Subscriptions: true})
+		if err != nil {
+			return err
+		}
+		if len(leafz.Leafs) != 1 {
+			return fmt.Errorf("expected 1 leaf, got %d", len(leafz.Leafs))
+		}
+		subs := leafz.Leafs[0].Subs
+		if !slices.Contains(subs, "bar") || !slices.Contains(subs, "*") {
+			return fmt.Errorf("leaf interest not registered yet: %v", subs)
+		}
+		return nil
+	})
 	// Check for local interest too.
 	checkSubInterest(t, sl, "$G", "bar", time.Second)
 
@@ -2617,7 +2632,7 @@ func TestLeafNodeSwitchGatewayToInterestModeOnly(t *testing.T) {
 	defer lc.Close()
 
 	// This is for our global responses since we are setting up GWs above.
-	leafSend, leafExpect := setupLeaf(t, lc, 8)
+	leafSend, leafExpect := setupLeaf(t, lc, 7)
 	leafSend("PING\r\n")
 	leafExpect(pongRe)
 }

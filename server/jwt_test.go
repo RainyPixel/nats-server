@@ -4672,6 +4672,53 @@ func TestJWTLimitsTemplate(t *testing.T) {
 	})
 }
 
+func TestJWTScopedSigningKeyTemplateProxyRequired(t *testing.T) {
+	kp, _ := nkeys.CreateAccount()
+	aPub, _ := kp.PublicKey()
+	claim := jwt.NewAccountClaims(aPub)
+	aSignScopedKp, aSignScopedPub := createKey(t)
+	signer := jwt.NewUserScope()
+	signer.Key = aSignScopedPub
+	signer.Template.ProxyRequired = true
+	claim.SigningKeys.AddScopedSigner(signer)
+	aJwt, err := claim.Encode(oKp)
+	require_NoError(t, err)
+	conf := createConfFile(t, fmt.Appendf(nil, `
+		listen: 127.0.0.1:-1
+		operator: %s
+		resolver: MEM
+		resolver_preload: {
+			%s: %s
+		}
+    `, ojwt, aPub, aJwt))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	l := &captureProxyRequiredLogger{ch: make(chan string, 1)}
+	s.SetLogger(l, true, false)
+
+	// The user JWT itself doesn't require a proxy, only the scoped template does.
+	ukp, _ := nkeys.CreateUser()
+	seed, _ := ukp.Seed()
+	upub, _ := ukp.PublicKey()
+	uclaim := newJWTTestUserClaims()
+	uclaim.Subject = upub
+	uclaim.SetScoped(true)
+	uclaim.IssuerAccount = aPub
+	require_False(t, uclaim.ProxyRequired)
+	ujwt, err := uclaim.Encode(aSignScopedKp)
+	require_NoError(t, err)
+	creds := genCredsFile(t, ujwt, seed)
+
+	_, err = nats.Connect(s.ClientURL(), nats.UserCredentials(creds))
+	require_True(t, errors.Is(err, nats.ErrAuthorization))
+	select {
+	case <-l.ch:
+	case <-time.After(time.Second):
+		t.Fatal("Expected proxy required error")
+	}
+}
+
 func TestJWTNoOperatorMode(t *testing.T) {
 	for _, login := range []bool{true, false} {
 		t.Run("", func(t *testing.T) {
@@ -6562,6 +6609,105 @@ func TestJWTMappings(t *testing.T) {
 	test("foo2", "bar2", true)
 }
 
+func TestClaimValidateRejectsBadMappings(t *testing.T) {
+	_, aPub := createKey(t)
+
+	t.Run("duplicate destination", func(t *testing.T) {
+		claim := jwt.NewAccountClaims(aPub)
+		claim.Mappings = map[jwt.Subject][]jwt.WeightedMapping{
+			"foo": {
+				{Subject: "dup", Weight: 50},
+				{Subject: "dup", Weight: 50},
+			},
+		}
+		err := claimValidate(claim)
+		require_Error(t, err)
+		require_True(t, strings.Contains(err.Error(), "duplicate entry"))
+	})
+
+	t.Run("invalid transform token", func(t *testing.T) {
+		claim := jwt.NewAccountClaims(aPub)
+		claim.Mappings = map[jwt.Subject][]jwt.WeightedMapping{
+			"foo.*": {{Subject: "bar.$2"}},
+		}
+		err := claimValidate(claim)
+		require_Error(t, err)
+	})
+
+	// Empty dest short-circuits ValidateMapping/NewSubjectTransform; src must
+	// still be rejected to match AddWeightedMappings' IsValidSubject(src).
+	t.Run("invalid src with empty dest", func(t *testing.T) {
+		claim := jwt.NewAccountClaims(aPub)
+		claim.Mappings = map[jwt.Subject][]jwt.WeightedMapping{
+			"foo..bar": {{Subject: ""}},
+		}
+		err := claimValidate(claim)
+		require_Error(t, err)
+		require_True(t, strings.Contains(err.Error(), "foo..bar"))
+	})
+
+	t.Run("valid mapping still accepted", func(t *testing.T) {
+		claim := jwt.NewAccountClaims(aPub)
+		claim.AddMapping("foo", jwt.WeightedMapping{Subject: "bar"})
+		require_NoError(t, claimValidate(claim))
+	})
+}
+
+func TestJWTMappingsRejectInvalidAndPreserveExisting(t *testing.T) {
+	sysKp, syspub := createKey(t)
+	sysJwt := encodeClaim(t, jwt.NewAccountClaims(syspub), syspub)
+	sysCreds := newUser(t, sysKp)
+
+	aKp, aPub := createKey(t)
+	aClaim := jwt.NewAccountClaims(aPub)
+	aClaim.AddMapping("foo", jwt.WeightedMapping{Subject: "bar1"})
+	aJwtGood := encodeClaim(t, aClaim, aPub)
+
+	// Duplicate destination: jwt.Validate allows this, AddWeightedMappings does not.
+	aClaim.Mappings = map[jwt.Subject][]jwt.WeightedMapping{
+		"foo": {
+			{Subject: "dup", Weight: 50},
+			{Subject: "dup", Weight: 50},
+		},
+	}
+	aJwtDup := encodeClaim(t, aClaim, aPub)
+
+	// Invalid transform token $2 with only one wildcard capture.
+	aClaim.Mappings = map[jwt.Subject][]jwt.WeightedMapping{
+		"foo.*": {{Subject: "bar.$2"}},
+	}
+	aJwtBadTransform := encodeClaim(t, aClaim, aPub)
+
+	dirSrv := t.TempDir()
+	conf := createConfFile(t, []byte(fmt.Sprintf(`
+		listen: 127.0.0.1:-1
+		operator: %s
+		system_account: %s
+		resolver: {
+			type: full
+			dir: '%s'
+		}
+    `, ojwt, syspub, dirSrv)))
+	srv, _ := RunServerWithConfig(conf)
+	defer srv.Shutdown()
+	updateJwt(t, srv.ClientURL(), sysCreds, sysJwt, 1)
+
+	require_Len(t, 1, updateJwt(t, srv.ClientURL(), sysCreds, aJwtGood, 1))
+
+	// Bad pushes must fail validation (passCnt == 0) and leave foo->bar1 intact.
+	require_Len(t, 0, updateJwt(t, srv.ClientURL(), sysCreds, aJwtDup, 1))
+	require_Len(t, 0, updateJwt(t, srv.ClientURL(), sysCreds, aJwtBadTransform, 1))
+
+	nc := natsConnect(t, srv.ClientURL(), createUserCreds(t, srv, aKp))
+	defer nc.Close()
+	sub, err := nc.SubscribeSync("bar1")
+	require_NoError(t, err)
+	require_NoError(t, nc.Flush())
+	require_NoError(t, nc.Publish("foo", nil))
+	_, err = sub.NextMsg(500 * time.Millisecond)
+	require_NoError(t, err)
+}
+
 func TestJWTOperatorPinnedAccounts(t *testing.T) {
 	kps, pubs, jwts := [4]nkeys.KeyPair{}, [4]string{}, [4]string{}
 	for i := 0; i < 4; i++ {
@@ -8128,4 +8274,58 @@ func TestJWTSystemAccountJetStreamDomainMapping(t *testing.T) {
 	defer nc.Close()
 	_, err := nc.Request(domainAPI[:len(domainAPI)-1]+"INFO", nil, 2*time.Second)
 	require_NoError(t, err)
+}
+
+// A real account connection limit must still be reported as such, and not
+// as an authentication error.
+func TestJWTAccountMaxConnsStillReportedAsAccountLimit(t *testing.T) {
+	s := opTrustBasicSetup()
+	defer s.Shutdown()
+	buildMemAccResolver(s)
+
+	okp, _ := nkeys.FromSeed(oSeed)
+
+	fooKP, _ := nkeys.CreateAccount()
+	fooPub, _ := fooKP.PublicKey()
+	fooAC := jwt.NewAccountClaims(fooPub)
+	fooAC.Limits.Conn = 1
+	fooJWT, err := fooAC.Encode(okp)
+	require_NoError(t, err)
+	addAccountToMemResolver(s, fooPub, fooJWT)
+
+	c1, cr1, cs1 := createClient(t, s, fooKP)
+	defer c1.close()
+	c1.parseAsync(cs1)
+	l, _ := cr1.ReadString('\n')
+	if !strings.HasPrefix(l, "PONG") {
+		t.Fatalf("Expected PONG, got %q", l)
+	}
+
+	el := &captureErrorLogger{errCh: make(chan string, 10)}
+	s.SetLogger(el, false, false)
+
+	// This one exceeds the account connection limit.
+	c2, cr2, cs2 := createClient(t, s, fooKP)
+	defer c2.close()
+	c2.parseAsync(cs2)
+	l, _ = cr2.ReadString('\n')
+	if !strings.Contains(l, ErrTooManyAccountConnections.Error()) {
+		t.Fatalf("Expected the account connection limit error, got %q", l)
+	}
+
+	// The server must report the limit, not an authentication violation.
+	var errs []string
+	for done := false; !done; {
+		select {
+		case e := <-el.errCh:
+			errs = append(errs, e)
+		case <-time.After(500 * time.Millisecond):
+			done = true
+		}
+	}
+	for _, e := range errs {
+		if strings.Contains(e, ErrAuthentication.Error()) {
+			t.Fatalf("account connection limit was reported as an authentication error: %q", e)
+		}
+	}
 }

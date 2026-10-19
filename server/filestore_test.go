@@ -4792,7 +4792,7 @@ func TestFileStoreExpireOnRecoverSubjectAccounting(t *testing.T) {
 
 	testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
 		fcfg.BlockSize = 100
-		ttl := 200 * time.Millisecond
+		ttl := 400 * time.Millisecond
 		cfg := StreamConfig{Name: "zzz", Subjects: []string{"*"}, Storage: FileStorage, MaxAge: ttl}
 		created := time.Now()
 		fs, err := newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
@@ -4802,12 +4802,14 @@ func TestFileStoreExpireOnRecoverSubjectAccounting(t *testing.T) {
 		// These are in first block.
 		fs.StoreMsg("A", nil, msg, 0)
 		fs.StoreMsg("B", nil, msg, 0)
-		time.Sleep(ttl / 2)
+		stored := time.Now()
+		// Leave a large margin so C doesn't expire as well if the restart is slow.
+		time.Sleep(ttl * 3 / 4)
 		// This one in 2nd block.
 		fs.StoreMsg("C", nil, msg, 0)
 
 		fs.Stop()
-		time.Sleep(ttl/2 + 10*time.Millisecond)
+		time.Sleep(time.Until(stored.Add(ttl + 10*time.Millisecond)))
 		fs, err = newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
 		require_NoError(t, err)
 		defer fs.Stop()
@@ -6897,6 +6899,64 @@ func TestFileStoreSubjectCorruption(t *testing.T) {
 		var n int
 		_, err := fmt.Sscanf(subj, "foo.%d", &n)
 		require_NoError(t, err)
+	}
+}
+
+func TestFileStoreNumPendingCanSkipStartingBlock(t *testing.T) {
+	for _, test := range []struct {
+		name           string
+		lastPerSubject bool
+		maxMsgsPer     int64
+	}{
+		{"LastPerSubject", true, 0},
+		{"MaxMsgsPerSubjectOne", false, 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fs, err := newFileStore(
+				FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 1024},
+				StreamConfig{Name: "TEST", Subjects: []string{"foo.*", "bar.*"}, Storage: FileStorage, MaxMsgsPer: test.maxMsgsPer})
+			require_NoError(t, err)
+			defer fs.Stop()
+
+			// Keep the first block full of non-matching subjects, with all
+			// matching subjects' last messages in later blocks.
+			msg := bytes.Repeat([]byte("A"), 100)
+			for _, prefix := range []string{"bar", "foo"} {
+				for i := range 20 {
+					_, _, err := fs.StoreMsg(fmt.Sprintf("%s.%d", prefix, i), nil, msg, 0)
+					require_NoError(t, err)
+				}
+			}
+
+			const startSeq = uint64(2)
+			fs.mu.RLock()
+			seqStart, _ := fs.selectMsgBlockWithIndex(startSeq)
+			require_Equal(t, seqStart, 0)
+			mb := fs.blks[seqStart]
+			fs.psim.Match([]byte("foo.*"), func(_ []byte, info *psi) {
+				require_True(t, info.lblk > mb.index)
+			})
+			fs.mu.RUnlock()
+
+			// Start inside an unloaded block so the correction scan would
+			// have to load it without the empty-lbm early return.
+			require_NoError(t, mb.flushPendingMsgs())
+			mb.mu.Lock()
+			require_True(t, startSeq > mb.first.seq && startSeq <= mb.last.seq)
+			mb.clearCacheAndOffset()
+			require_True(t, mb.cacheNotLoaded())
+			loads := mb.cloads
+			mb.mu.Unlock()
+
+			total, validThrough, err := fs.NumPending(startSeq, "foo.*", test.lastPerSubject)
+			require_NoError(t, err)
+			require_Equal(t, total, uint64(20))
+			require_Equal(t, validThrough, uint64(40))
+			mb.mu.RLock()
+			defer mb.mu.RUnlock()
+			require_Equal(t, mb.cloads, loads)
+			require_True(t, mb.cacheNotLoaded())
+		})
 	}
 }
 
@@ -9448,6 +9508,114 @@ func TestFileStoreMessageTTL(t *testing.T) {
 	require_Equal(t, ss.Msgs, 0)
 }
 
+func TestFileStoreMessageTTLRemovedOutOfBandDoesNotLeakTHW(t *testing.T) {
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: t.TempDir()},
+		StreamConfig{Name: "zzz", Subjects: []string{"test.>"}, Storage: FileStorage, AllowMsgTTL: true, AllowRollup: true})
+	require_NoError(t, err)
+	defer fs.Stop()
+
+	ttl := int64(1) // 1 second
+
+	for i := 1; i <= 10; i++ {
+		_, _, err = fs.StoreMsg("test.a", nil, nil, ttl)
+		require_NoError(t, err)
+	}
+
+	fs.mu.RLock()
+	count := fs.ttls.Count()
+	fs.mu.RUnlock()
+	require_Equal(t, count, 10)
+
+	// Remove the messages out of band, the way a rollup or a subject purge does.
+	// This path does not consult the THW, so the entries stay behind.
+	purged, err := fs.PurgeEx("test.a", 0, 0)
+	require_NoError(t, err)
+	require_Equal(t, purged, 10)
+
+	// Once the TTLs are due, the expiry pass must notice the messages are already
+	// gone and drop the entries, instead of retrying them on every pass forever.
+	time.Sleep(time.Second * 2)
+	fs.expireMsgs()
+
+	fs.mu.RLock()
+	count = fs.ttls.Count()
+	fs.mu.RUnlock()
+	require_Equal(t, count, 0)
+}
+
+func TestFileStoreMessageTTLTruncatedBelowDoesNotLeakTHW(t *testing.T) {
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: t.TempDir()},
+		StreamConfig{Name: "zzz", Subjects: []string{"test.>"}, Storage: FileStorage, AllowMsgTTL: true})
+	require_NoError(t, err)
+	defer fs.Stop()
+
+	ttl := int64(1) // 1 second
+
+	for i := 1; i <= 10; i++ {
+		_, _, err = fs.StoreMsg("test.a", nil, nil, ttl)
+		require_NoError(t, err)
+	}
+
+	// Truncate below the last TTL message. LastSeq drops to 5 and the entries for
+	// 6..10 now point past the end of the stream, so removeMsg reports ErrStoreEOF.
+	require_NoError(t, fs.Truncate(5))
+
+	var ss StreamState
+	fs.FastState(&ss)
+	require_Equal(t, ss.LastSeq, 5)
+
+	time.Sleep(time.Second * 2)
+	fs.expireMsgs()
+
+	fs.mu.RLock()
+	count := fs.ttls.Count()
+	fs.mu.RUnlock()
+	require_Equal(t, count, 0)
+}
+
+func TestFileStoreMessageTTLRemovedOutOfBandPrunedTHWIsPersisted(t *testing.T) {
+	dir := t.TempDir()
+	cfg := StreamConfig{Name: "zzz", Subjects: []string{"test.>"}, Storage: FileStorage, AllowMsgTTL: true, AllowRollup: true}
+
+	fs, err := newFileStore(FileStoreConfig{StoreDir: dir}, cfg)
+	require_NoError(t, err)
+
+	ttl := int64(1) // 1 second
+
+	for i := 1; i <= 10; i++ {
+		_, _, err = fs.StoreMsg("test.a", nil, nil, ttl)
+		require_NoError(t, err)
+	}
+
+	// Remove out of band and flush, so thw.db on disk still carries the ten entries
+	// and nothing after this point dirties the state except the pruning itself.
+	purged, err := fs.PurgeEx("test.a", 0, 0)
+	require_NoError(t, err)
+	require_Equal(t, purged, 10)
+	require_NoError(t, fs.forceWriteFullState())
+
+	time.Sleep(time.Second * 2)
+	fs.expireMsgs()
+
+	fs.mu.RLock()
+	count := fs.ttls.Count()
+	fs.mu.RUnlock()
+	require_Equal(t, count, 0)
+
+	// A restart must not bring the stale entries back from thw.db.
+	fs.Stop()
+	fs, err = newFileStore(FileStoreConfig{StoreDir: dir}, cfg)
+	require_NoError(t, err)
+	defer fs.Stop()
+
+	fs.mu.RLock()
+	count = fs.ttls.Count()
+	fs.mu.RUnlock()
+	require_Equal(t, count, 0)
+}
+
 func TestFileStoreMessageTTLRestart(t *testing.T) {
 	dir := t.TempDir()
 
@@ -10573,9 +10741,25 @@ func TestFileStoreRecoverDoesNotResetStreamState(t *testing.T) {
 }
 
 func TestFileStoreAccessTimeSpinUp(t *testing.T) {
-	// In case running lots of tests.
-	time.Sleep(time.Second)
-	ngr := runtime.NumGoroutine()
+	// Only count the access time Go routine, other tests may still be spinning down theirs.
+	numAtsGoroutines := func() int {
+		buf := make([]byte, 1<<20)
+		for {
+			n := runtime.Stack(buf, true)
+			if n < len(buf) {
+				return strings.Count(string(buf[:n]), "server/ats.Register.func")
+			}
+			buf = make([]byte, 2*len(buf))
+		}
+	}
+
+	// In case running lots of tests, give other filestores a chance to stop.
+	// Another filestore could still be registered, so this is our baseline.
+	baseline := numAtsGoroutines()
+	for start := time.Now(); baseline > 0 && time.Since(start) < 2*time.Second; {
+		time.Sleep(50 * time.Millisecond)
+		baseline = numAtsGoroutines()
+	}
 
 	fs, err := newFileStore(
 		FileStoreConfig{StoreDir: t.TempDir()},
@@ -10585,12 +10769,16 @@ func TestFileStoreAccessTimeSpinUp(t *testing.T) {
 
 	at := ats.AccessTime()
 	require_True(t, at != 0)
+	require_True(t, numAtsGoroutines() >= 1)
 
 	// Now check we also cleanup.
 	fs.Stop()
-	time.Sleep(2 * ats.TickInterval)
-	ngra := runtime.NumGoroutine()
-	require_Equal(t, ngr, ngra)
+	checkFor(t, 2*time.Second, 50*time.Millisecond, func() error {
+		if n := numAtsGoroutines(); n > baseline {
+			return fmt.Errorf("expected access time Go routines to return to %d, got %d", baseline, n)
+		}
+		return nil
+	})
 }
 
 func TestFileStoreUpdateConfigTTLState(t *testing.T) {
@@ -13184,6 +13372,39 @@ func TestFileStoreCompactRewritesFileWithSwap(t *testing.T) {
 	require_Equal(t, mbcache.idx[0], 0)
 }
 
+func TestFileStoreCompactSync(t *testing.T) {
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: t.TempDir(), BlockSize: defaultMediumBlockSize, SyncAlways: true, SyncInterval: time.Hour},
+		StreamConfig{Name: "WAL", Storage: FileStorage},
+	)
+	require_NoError(t, err)
+	defer fs.Stop()
+
+	// Fill one block past the compact threshold
+	mb := fs.getFirstBlock()
+	msg := make([]byte, 256*1024)
+	var seq, rbytes uint64
+	for rbytes <= compactMinimum {
+		seq, _, err = fs.StoreMsg(_EMPTY_, nil, msg, 0)
+		require_NoError(t, err)
+		mb.mu.RLock()
+		rbytes = mb.rbytes
+		mb.mu.RUnlock()
+	}
+	fs.syncBlocks()
+	require_Equal(t, fs.numMsgBlocks(), 1)
+
+	// Compact to seq so that a new block is written, containing only the last entry.
+	// Verify that with SyncAlways the new block file does not need sync.
+	purged, err := fs.Compact(seq)
+	require_NoError(t, err)
+	require_Equal(t, purged, seq-1)
+	mb.mu.RLock()
+	defer mb.mu.RUnlock()
+	require_LessThan(t, mb.rbytes, rbytes)
+	require_False(t, mb.needSync)
+}
+
 func TestFileStoreIndexCacheBufIdxMismatch(t *testing.T) {
 	const (
 		KindTruncateFull = iota
@@ -14983,6 +15204,37 @@ func TestFileStoreNoDirectoryNotEmptyError(t *testing.T) {
 	}
 }
 
+func TestFileStoreConsumerNoMetaWriteAfterClose(t *testing.T) {
+	for _, op := range []string{"Stop", "Delete"} {
+		t.Run(op, func(t *testing.T) {
+			// Writes after close would end up in the working directory.
+			cwd := t.TempDir()
+			t.Chdir(cwd)
+
+			fs, err := newFileStore(FileStoreConfig{StoreDir: t.TempDir()}, StreamConfig{Name: "TEST", Storage: FileStorage, Subjects: []string{"foo"}})
+			require_NoError(t, err)
+			defer fs.Stop()
+
+			cfg := ConsumerConfig{Durable: "CONSUMER", AckPolicy: AckExplicit}
+			obs, err := fs.ConsumerStore("CONSUMER", time.Time{}, &cfg)
+			require_NoError(t, err)
+			o := obs.(*consumerFileStore)
+
+			if op == "Stop" {
+				require_NoError(t, o.Stop())
+			} else {
+				require_NoError(t, o.Delete())
+			}
+			require_Error(t, o.UpdateConfig(&cfg), ErrStoreClosed)
+			require_Error(t, o.updateConfig(cfg), ErrStoreClosed)
+
+			entries, err := os.ReadDir(cwd)
+			require_NoError(t, err)
+			require_Len(t, len(entries), 0)
+		})
+	}
+}
+
 func TestFileStoreDontLoadSubjectStateIfNotPurged(t *testing.T) {
 	fcfg := FileStoreConfig{StoreDir: t.TempDir()}
 	cfg := StreamConfig{Name: "zzz", Storage: FileStorage, Subjects: []string{">"}}
@@ -16530,4 +16782,136 @@ func TestFileStoreStopWaitsForInflightSync(t *testing.T) {
 
 	fs.syncMu.Unlock()
 	require_NoError(t, <-deleteDone)
+}
+
+func testFileStoreConcurrentCompaction(t *testing.T, read func(*fileStore, uint64) error) {
+	t.Helper()
+	for _, blocks := range []int{2, 64} {
+		t.Run(fmt.Sprintf("blocks=%d", blocks), func(t *testing.T) {
+			fs, err := newFileStore(
+				FileStoreConfig{
+					StoreDir: t.TempDir(), BlockSize: 1024 * 1024,
+					CacheExpire: time.Hour, SyncInterval: time.Hour,
+				},
+				StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Storage: FileStorage, Retention: WorkQueuePolicy},
+			)
+			require_NoError(t, err)
+			defer fs.Stop()
+
+			// A populated first block gives readers time to overlap the compaction scan.
+			const seq = 4096
+			for range seq {
+				_, _, err := fs.StoreMsg("foo", nil, []byte("hello"), 0)
+				require_NoError(t, err)
+			}
+			for i := 1; i < blocks; i++ {
+				fs.mu.Lock()
+				_, err := fs.newMsgBlockForWrite()
+				fs.mu.Unlock()
+				require_NoError(t, err)
+				_, _, err = fs.StoreMsg("foo", nil, []byte("hello"), 0)
+				require_NoError(t, err)
+			}
+			removed, err := fs.RemoveMsg(2)
+			require_NoError(t, err)
+			require_True(t, removed)
+			require_NoError(t, fs.FlushAllPending())
+			require_Equal(t, fs.numMsgBlocks(), blocks)
+			require_NoError(t, read(fs, seq))
+
+			var stop atomic.Bool
+			var reads atomic.Uint64
+			var wg sync.WaitGroup
+			errs := make(chan error, 1)
+			for range 4 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for !stop.Load() {
+						if err := read(fs, seq); err != nil {
+							select {
+							case errs <- err:
+							default:
+							}
+							return
+						}
+						reads.Add(1)
+						runtime.Gosched()
+					}
+				}()
+			}
+			defer func() { stop.Store(true); wg.Wait() }()
+
+			mb := fs.getFirstBlock()
+			for range 25 {
+				// Match syncBlocks' shared store lock and exclusive block lock.
+				fs.mu.RLock()
+				mb.mu.Lock()
+				err := mb.compact()
+				mb.mu.Unlock()
+				fs.mu.RUnlock()
+				require_NoError(t, err)
+				runtime.Gosched()
+			}
+			stop.Store(true)
+			wg.Wait()
+			_, err = fs.LoadMsg(seq, nil)
+			require_NoError(t, err)
+			select {
+			case err := <-errs:
+				t.Fatal(err)
+			default:
+			}
+			require_True(t, reads.Load() > 0)
+			require_NoError(t, read(fs, seq))
+		})
+	}
+}
+
+func TestFileStoreCompactionPreservesConcurrentBlockSelection(t *testing.T) {
+	testFileStoreConcurrentCompaction(t, func(fs *fileStore, seq uint64) error {
+		sm, _, err := fs.LoadNextMsg("", false, seq, nil)
+		if err != nil {
+			return err
+		}
+		if sm.seq != seq {
+			return fmt.Errorf("read starting at %d returned %d", seq, sm.seq)
+		}
+		return nil
+	})
+}
+
+func TestFileStoreCompactionPreservesRedelivery(t *testing.T) {
+	testFileStoreConcurrentCompaction(t, func(fs *fileStore, seq uint64) error {
+		var state StreamState
+		fs.FastState(&state)
+		o := &consumer{
+			srv:       &Server{opts: &Options{}},
+			mset:      &stream{store: fs},
+			cfg:       ConsumerConfig{AckPolicy: AckExplicit},
+			retention: WorkQueuePolicy,
+			sseq:      state.LastSeq + 1,
+			dseq:      2,
+			asflr:     seq - 1,
+			maxdc:     10,
+			pending:   map[uint64]*Pending{seq: {Sequence: 1, Timestamp: time.Now().Add(-time.Minute).UnixNano()}},
+		}
+		o.addToRedeliverQueue(seq)
+		o.mu.Lock()
+		pmsg, dc, err := o.getNextMsg()
+		_, pending := o.pending[seq]
+		_, retry := o.rdc[seq]
+		floor := o.asflr
+		o.mu.Unlock()
+		var delivered uint64
+		if pmsg != nil {
+			delivered = pmsg.seq
+			pmsg.returnToPool()
+		}
+		if err != nil || delivered != seq || dc != 2 || !pending || !retry || floor != seq-1 {
+			return fmt.Errorf("retained redelivery lost: seq=%d deliveries=%d error=%v pending=%v retry=%v ack_floor=%d",
+				delivered, dc, err, pending, retry, floor)
+		}
+		return nil
+	})
 }

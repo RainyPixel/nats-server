@@ -2687,6 +2687,27 @@ func TestJetStreamClusterUserSnapshotAndRestore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Unexpected error: %v", err)
 	}
+	// Clustered ephemeral consumers use the assignment name as their identity,
+	// while the original consumer config can have an empty Name. Make sure a
+	// snapshot remains restorable in that case.
+	ephSubj := nats.NewInbox()
+	ephSub, err := nc.Subscribe(ephSubj, func(*nats.Msg) {})
+	if err != nil {
+		t.Fatalf("Unexpected error subscribing for ephemeral consumer: %v", err)
+	}
+	defer ephSub.Unsubscribe()
+	if err := nc.Flush(); err != nil {
+		t.Fatalf("Unexpected error flushing ephemeral consumer subscription: %v", err)
+	}
+	eph, err := js.AddConsumer("TEST", &nats.ConsumerConfig{
+		DeliverSubject:    ephSubj,
+		DeliverPolicy:     nats.DeliverNewPolicy,
+		AckPolicy:         nats.AckNonePolicy,
+		InactiveThreshold: time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("Unexpected error creating ephemeral consumer: %v", err)
+	}
 
 	jsub, err := js.PullSubscribe("foo", "dlc")
 	if err != nil {
@@ -2840,6 +2861,7 @@ func TestJetStreamClusterUserSnapshotAndRestore(t *testing.T) {
 
 	// Wait on the system to elect a leader for the restored consumer.
 	c.waitOnConsumerLeader("$G", "TEST", "dlc")
+	c.waitOnConsumerLeader("$G", "TEST", eph.Name)
 
 	// Now check for the consumer being recreated.
 	nci, err := js.ConsumerInfo("TEST", "dlc")
@@ -2857,6 +2879,14 @@ func TestJetStreamClusterUserSnapshotAndRestore(t *testing.T) {
 	nci.AckFloor.Last, ci.AckFloor.Last = nil, nil
 	if nci.AckFloor != ci.AckFloor {
 		t.Fatalf("Ack floors did not match %+v vs %+v", nci.AckFloor, ci.AckFloor)
+	}
+
+	ephInfo, err := js.ConsumerInfo("TEST", eph.Name)
+	if err != nil {
+		t.Fatalf("Unexpected error getting restored ephemeral consumer info: %v", err)
+	}
+	if ephInfo.Config.Durable != _EMPTY_ {
+		t.Fatalf("Expected restored consumer to remain ephemeral, got durable %q", ephInfo.Config.Durable)
 	}
 
 	// Make sure consumer works.
@@ -4746,17 +4776,25 @@ func TestJetStreamClusterStreamPeerRemoveNoReplacementIsRejected(t *testing.T) {
 				require_NotNil(t, sa)
 				require_True(t, sa.Group.Desired == nil)
 				require_True(t, slices.Equal(sa.Group.Peers, peers))
+				require_True(t, sjs.cluster.inflightStreams[globalAccountName]["TEST"] == nil)
 			}
 			checkPeers()
 
 			// A meta leader change runs reconcilePeerAssignments, which must find
-			// nothing to heal.
+			// nothing to heal. The old leader keeps reporting itself as leader until
+			// its monitor goroutine processes the leader change, wait for a newer term.
+			term := ml.getJetStream().getMetaGroup().Term()
 			require_NoError(t, ml.getJetStream().getMetaGroup().StepDown())
-			c.waitOnLeader()
-			ml = c.leader()
-			require_NotNil(t, ml)
-
-			time.Sleep(500 * time.Millisecond)
+			checkFor(t, 2*time.Second, 50*time.Millisecond, func() error {
+				ml = c.leader()
+				if ml == nil {
+					return errors.New("no meta leader")
+				}
+				if nterm := ml.getJetStream().getMetaGroup().Term(); nterm <= term {
+					return fmt.Errorf("meta leader still in term %d", nterm)
+				}
+				return nil
+			})
 			checkPeers()
 
 			// The stream is untouched and still fully usable.
@@ -5466,17 +5504,25 @@ func TestJetStreamClusterConsumerPeerRemoveNoReplacementIsRejected(t *testing.T)
 				require_NotNil(t, ca)
 				require_True(t, ca.Group.Desired == nil)
 				require_True(t, slices.Equal(ca.Group.Peers, peers))
+				require_True(t, sjs.cluster.inflightConsumers[globalAccountName]["TEST"]["CONSUMER"] == nil)
 			}
 			checkPeers()
 
 			// A meta leader change runs reconcilePeerAssignments, which must find
-			// nothing to heal.
+			// nothing to heal. The old leader keeps reporting itself as leader until
+			// its monitor goroutine processes the leader change, wait for a newer term.
+			term := ml.getJetStream().getMetaGroup().Term()
 			require_NoError(t, ml.getJetStream().getMetaGroup().StepDown())
-			c.waitOnLeader()
-			ml = c.leader()
-			require_NotNil(t, ml)
-
-			time.Sleep(500 * time.Millisecond)
+			checkFor(t, 2*time.Second, 50*time.Millisecond, func() error {
+				ml = c.leader()
+				if ml == nil {
+					return errors.New("no meta leader")
+				}
+				if nterm := ml.getJetStream().getMetaGroup().Term(); nterm <= term {
+					return fmt.Errorf("meta leader still in term %d", nterm)
+				}
+				return nil
+			})
 			checkPeers()
 
 			// The consumer is untouched and still fully usable.
@@ -8366,6 +8412,68 @@ func TestJetStreamClusterCrossAccountMirrorsAndSources(t *testing.T) {
 
 }
 
+// https://github.com/nats-io/nats-server/issues/8630
+func TestJetStreamClusterCrossAccountMirrorsAndSourcesFlowControlStalled(t *testing.T) {
+	fcImport := `{ service: {account: JS, subject: "$JS.FC.>" }}`
+	require_True(t, strings.Contains(jsClusterMirrorSourceImportsTempl, fcImport))
+
+	for _, test := range []struct {
+		name  string
+		templ string
+		stall bool
+	}{
+		{"with FC import", jsClusterMirrorSourceImportsTempl, false},
+		{"without FC import", strings.Replace(jsClusterMirrorSourceImportsTempl, fcImport, "", 1), true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := createJetStreamClusterWithTemplate(t, test.templ, "C1", 3)
+			defer c.shutdown()
+
+			s := c.randomServer()
+			nc, js := jsClientConnect(t, s, nats.UserInfo("rip", "pass"))
+			defer nc.Close()
+
+			_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Replicas: 2})
+			require_NoError(t, err)
+
+			// Publish enough bytes so the first delivery burst triggers a flow control request.
+			toSend := 3000
+			for range toSend {
+				_, err = js.Publish("TEST", make([]byte, 1024))
+				require_NoError(t, err)
+			}
+
+			nc2, js2 := jsClientConnect(t, s)
+			defer nc2.Close()
+
+			ext := &nats.ExternalStream{APIPrefix: "RI.JS.API", DeliverPrefix: "RI.DELIVER.SYNC"}
+			_, err = js2.AddStream(&nats.StreamConfig{Name: "M", Mirror: &nats.StreamSource{Name: "TEST", External: ext}})
+			require_NoError(t, err)
+			_, err = js2.AddStream(&nats.StreamConfig{Name: "S", Sources: []*nats.StreamSource{{Name: "TEST", External: ext}}})
+			require_NoError(t, err)
+
+			checkFor(t, 10*time.Second, 200*time.Millisecond, func() error {
+				for _, name := range []string{"M", "S"} {
+					si, err := js2.StreamInfo(name)
+					require_NoError(t, err)
+					ssi := si.Mirror
+					if name == "S" {
+						ssi = si.Sources[0]
+					}
+					if !test.stall {
+						if ssi.Error != nil || si.State.Msgs != uint64(toSend) {
+							return fmt.Errorf("%s: err=%v, msgs=%d", name, ssi.Error, si.State.Msgs)
+						}
+					} else if ssi.Error == nil || ssi.Error.ErrorCode != nats.ErrorCode(JSSourceConsumerFlowControlStalledErr) || si.State.Msgs >= uint64(toSend) {
+						return fmt.Errorf("%s: expected stalled error, err=%v, msgs=%d", name, ssi.Error, si.State.Msgs)
+					}
+				}
+				return nil
+			})
+		})
+	}
+}
+
 func TestJetStreamClusterFailMirrorsAndSources(t *testing.T) {
 	c := createJetStreamClusterWithTemplate(t, jsClusterMirrorSourceImportsTempl, "C1", 3)
 	defer c.shutdown()
@@ -9781,7 +9889,7 @@ func TestJetStreamClusterConsumerInfoAfterCreate(t *testing.T) {
 	// This is fine for the RAFT log and allowing the consumer to be created,
 	// but we will not be able to apply the consumer assignment for some time.
 	mjs := nl.getJetStream()
-	require_NotNil(t, js)
+	require_NotNil(t, mjs)
 	mg := mjs.getMetaGroup()
 	require_NotNil(t, mg)
 	err = mg.(*raft).PauseApply()
@@ -9993,7 +10101,7 @@ func TestJetStreamClusterStreamHealthCheckMustNotRecreate(t *testing.T) {
 		acc, err := rs.lookupAccount(globalAccountName)
 		require_NoError(t, err)
 		mset, err := acc.lookupStream("TEST")
-		require_NotNil(t, err)
+		require_NoError(t, err)
 
 		sjs := rs.getJetStream()
 		sjs.mu.Lock()
@@ -10104,7 +10212,7 @@ func TestJetStreamClusterStreamHealthCheckMustNotDeleteEarly(t *testing.T) {
 		acc, err := rs.lookupAccount(globalAccountName)
 		require_NoError(t, err)
 		mset, err := acc.lookupStream("TEST")
-		require_NotNil(t, err)
+		require_NoError(t, err)
 
 		sjs := rs.getJetStream()
 		sjs.mu.Lock()
@@ -10178,7 +10286,7 @@ func TestJetStreamClusterStreamHealthCheckOnlyReportsSkew(t *testing.T) {
 		acc, err := rs.lookupAccount(globalAccountName)
 		require_NoError(t, err)
 		mset, err := acc.lookupStream("TEST")
-		require_NotNil(t, err)
+		require_NoError(t, err)
 
 		sjs := rs.getJetStream()
 		sjs.mu.Lock()
@@ -10314,7 +10422,7 @@ func TestJetStreamClusterConsumerHealthCheckMustNotRecreate(t *testing.T) {
 		acc, err := rs.lookupAccount(globalAccountName)
 		require_NoError(t, err)
 		mset, err := acc.lookupStream("TEST")
-		require_NotNil(t, err)
+		require_NoError(t, err)
 
 		sjs := rs.getJetStream()
 		sjs.mu.Lock()
@@ -10436,7 +10544,7 @@ func TestJetStreamClusterConsumerHealthCheckMustNotDeleteEarly(t *testing.T) {
 		acc, err := rs.lookupAccount(globalAccountName)
 		require_NoError(t, err)
 		mset, err := acc.lookupStream("TEST")
-		require_NotNil(t, err)
+		require_NoError(t, err)
 		o := mset.lookupConsumer("CONSUMER")
 
 		sjs := rs.getJetStream()
@@ -10516,7 +10624,7 @@ func TestJetStreamClusterConsumerHealthCheckOnlyReportsSkew(t *testing.T) {
 		acc, err := rs.lookupAccount(globalAccountName)
 		require_NoError(t, err)
 		mset, err := acc.lookupStream("TEST")
-		require_NotNil(t, err)
+		require_NoError(t, err)
 		o := mset.lookupConsumer("CONSUMER")
 
 		sjs := rs.getJetStream()
@@ -12455,7 +12563,7 @@ func TestJetStreamClusterSetPreferredToOnlineNode(t *testing.T) {
 	js = ml.getJetStream()
 	cc = js.cluster
 	require_NotNil(t, cc)
-	peers, err := cc.selectPeerGroup(3, "R3S", cfg, nil, 0, nil)
+	peers, err := cc.selectPeerGroup(3, "R3S", cfg, nil, 0, nil, 1, nil)
 	// Need explicit nil-check.
 	if err != nil {
 		require_NoError(t, err)
@@ -12730,7 +12838,8 @@ func TestJetStreamClusterWALReplayPreservesFirstSeq(t *testing.T) {
 
 type snapshotlessRaftNode struct {
 	RaftNode
-	id string
+	id    string
+	peers []string
 }
 
 func (n *snapshotlessRaftNode) ID() string                         { return n.id }
@@ -12738,51 +12847,132 @@ func (n *snapshotlessRaftNode) Progress() (uint64, uint64, uint64) { return 1, 1
 func (n *snapshotlessRaftNode) LoadLastSnapshot() (uint64, []byte, error) {
 	return 0, nil, errNoSnapAvailable
 }
+func (n *snapshotlessRaftNode) Peers() []*Peer {
+	peers := make([]*Peer, 0, len(n.peers))
+	for _, p := range n.peers {
+		peers = append(peers, &Peer{ID: p})
+	}
+	return peers
+}
 
 func TestJetStreamClusterPrepareForWALReplayPreservesR1ScaleUpSource(t *testing.T) {
+	const source = "source"
+	for _, test := range []struct {
+		title   string
+		peers   []string
+		origin  *desiredRaftGroupOrigin
+		desired []string
+		msgs    uint64
+	}{
+		// The original R1 peer restarting before bootstrap completed.
+		{"R1 origin", []string{source}, &desiredRaftGroupOrigin{Peers: []string{source}, Replicas: 1}, []string{source, "peer-2", "peer-3"}, 3},
+		// After stacked updates the origin needn't name the source, only the membership does.
+		{"stacked origin", []string{source}, &desiredRaftGroupOrigin{Peers: []string{source, "peer-2", "peer-3"}, Replicas: 3}, []string{source, "peer-4", "peer-5"}, 3},
+		// The source only adds peers after snapshotting, so a WAL without one is complete.
+		{"not sole member", []string{source, "peer-2"}, &desiredRaftGroupOrigin{Peers: []string{source}, Replicas: 1}, []string{source, "peer-2", "peer-3"}, 0},
+		// A plain R1 isn't scaling up, its WAL is complete.
+		{"plain R1", []string{source}, nil, nil, 0},
+		// A scale down to R1 doesn't grow, its WAL is complete.
+		{"scale down to R1", []string{source}, &desiredRaftGroupOrigin{Peers: []string{source, "peer-2", "peer-3"}, Replicas: 3}, []string{source}, 0},
+	} {
+		t.Run(test.title, func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+
+			nc, js := jsClientConnect(t, s)
+			defer nc.Close()
+
+			_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Storage: nats.FileStorage})
+			require_NoError(t, err)
+			for range 3 {
+				_, err = js.Publish("foo", []byte("msg"))
+				require_NoError(t, err)
+			}
+
+			mset, err := s.GlobalAccount().lookupStream("TEST")
+			require_NoError(t, err)
+			fs := mset.store.(*fileStore)
+			fs.syncOnFlush.Store(true)
+
+			n := &snapshotlessRaftNode{id: source, peers: test.peers}
+			mset.mu.Lock()
+			mset.node = n
+			mset.sa = &streamAssignment{Group: &raftGroup{}}
+			if test.desired != nil {
+				mset.sa.Group.Desired = &desiredRaftGroup{Peers: test.desired, Origin: test.origin}
+			}
+			mset.mu.Unlock()
+			defer func() {
+				mset.mu.Lock()
+				mset.node, mset.sa = nil, nil
+				mset.mu.Unlock()
+			}()
+
+			// A sole member's new WAL can't reconstruct the existing stream state, so its store must be preserved.
+			require_NoError(t, prepareStreamRecovery(mset, n))
+			state := mset.state()
+			require_Equal(t, state.Msgs, test.msgs)
+			require_Equal(t, state.LastSeq, test.msgs)
+		})
+	}
+}
+
+func TestJetStreamClusterInterestCheckDoesNotCompactPastReplay(t *testing.T) {
 	s := RunBasicJetStreamServer(t)
 	defer s.Shutdown()
 
 	nc, js := jsClientConnect(t, s)
 	defer nc.Close()
 
-	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Storage: nats.FileStorage})
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name:      "TEST",
+		Subjects:  []string{"foo"},
+		Storage:   nats.FileStorage,
+		Retention: nats.InterestPolicy,
+	})
 	require_NoError(t, err)
-	for range 3 {
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "C", AckPolicy: nats.AckExplicitPolicy})
+	require_NoError(t, err)
+
+	const numMsgs = 3
+	for range numMsgs {
 		_, err = js.Publish("foo", []byte("msg"))
 		require_NoError(t, err)
+	}
+	sub, err := js.PullSubscribe("foo", "C")
+	require_NoError(t, err)
+	msgs, err := sub.Fetch(numMsgs)
+	require_NoError(t, err)
+	for _, m := range msgs {
+		require_NoError(t, m.AckSync())
 	}
 
 	mset, err := s.GlobalAccount().lookupStream("TEST")
 	require_NoError(t, err)
-	fs := mset.store.(*fileStore)
-	fs.syncOnFlush.Store(true)
+	checkFor(t, 2*time.Second, 50*time.Millisecond, func() error {
+		if state := mset.state(); state.Msgs != 0 {
+			return fmt.Errorf("expected acked messages to be removed, got %d", state.Msgs)
+		}
+		return nil
+	})
 
-	// Simulate the original R1 peer restarting before bootstrap completed.
-	const source = "source"
-	n := &snapshotlessRaftNode{id: source}
-	mset.mu.Lock()
-	mset.node = n
-	mset.sa = &streamAssignment{Group: &raftGroup{Desired: &desiredRaftGroup{
-		Peers: []string{source, "peer-2", "peer-3"},
-		Origin: &desiredRaftGroupOrigin{
-			Peers:    []string{source},
-			Replicas: 1,
-		},
-	}}}
-	mset.mu.Unlock()
-	defer func() {
-		mset.mu.Lock()
-		mset.node, mset.sa = nil, nil
-		mset.mu.Unlock()
-	}()
+	// Checking interest on the full store leaves the consumer's check floor
+	// past the last message, as when a replicated stream starts up.
+	mset.checkInterestState()
 
-	// Its new WAL cannot reconstruct the existing R1 stream state,
-	// prepareStreamRecovery must preserve the stream store
-	require_NoError(t, prepareStreamRecovery(mset, n))
-	state := mset.state()
-	require_Equal(t, state.Msgs, 3)
-	require_Equal(t, state.LastSeq, 3)
+	// Recovery truncates the store to replay the Raft log, while the
+	// consumer's ack and check floors are still at the last message.
+	require_NoError(t, mset.prepareForWALReplay(nil))
+	require_Equal(t, mset.lastSeq(), 0)
+
+	// A leader change checks interest before the replay has caught up. It
+	// must not compact the store past the messages that are still to come.
+	mset.checkInterestState()
+	require_Equal(t, mset.state().LastSeq, 0)
+	for seq := uint64(1); seq <= numMsgs; seq++ {
+		require_NoError(t, mset.store.StoreRawMsg("foo", nil, []byte("msg"), seq, time.Now().UnixNano(), 0, false))
+	}
+	require_Equal(t, mset.state().LastSeq, numMsgs)
 }
 
 func TestJetStreamClusterPrepareForWALReplayTruncatesStore(t *testing.T) {
@@ -15328,6 +15518,74 @@ func TestJetStreamClusterRaftCatchupSignalsMetaRecoveryRecreateConsumerRemoved(t
 		return nil
 	})
 }
+
+func TestJetStreamClusterMetaCatchupRespondsToStagedRequests(t *testing.T) {
+	c := createJetStreamClusterWithTemplateAndModHook(t, jsClusterTempl, "R3S", 3,
+		func(serverName, _, _, conf string) string {
+			return fmt.Sprintf("%s\nserver_tags: [%s]", conf, serverName)
+		})
+	defer c.shutdown()
+
+	// All assets are R1 on rs, so rs responds for them.
+	rs := c.randomNonLeader()
+	tags := []string{rs.Name()}
+	nc, js := jsClientConnect(t, c.leader())
+	defer nc.Close()
+	for _, name := range []string{"TEST", "OLD"} {
+		_, err := js.AddStream(&nats.StreamConfig{Name: name, Placement: &nats.Placement{Tags: tags}})
+		require_NoError(t, err)
+	}
+	_, err := js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "OLD"})
+	require_NoError(t, err)
+
+	// Put rs in a catchup to an unreachable index, so it ignores new entries. Once stalled for 2s,
+	// the leader's next heartbeat makes rs request a real catchup, which delivers the requests below.
+	meta := rs.getJetStream().getMetaGroup().(*raft)
+	meta.Lock()
+	meta.createCatchup(&appendEntry{pterm: 100, pindex: 100})
+	meta.Unlock()
+
+	sub := natsSubSync(t, nc, "reply")
+	for _, r := range []struct {
+		subj string
+		req  any
+	}{
+		{fmt.Sprintf(JSApiStreamCreateT, "NEW"), &StreamConfig{Name: "NEW", Storage: FileStorage, Placement: &Placement{Tags: tags}}},
+		{fmt.Sprintf(JSApiDurableCreateT, "TEST", "NEW"), &CreateConsumerRequest{Stream: "TEST", Config: ConsumerConfig{Durable: "NEW"}}},
+		{fmt.Sprintf(JSApiStreamDeleteT, "OLD"), nil},
+		{fmt.Sprintf(JSApiConsumerDeleteT, "TEST", "OLD"), nil},
+	} {
+		var b []byte
+		if r.req != nil {
+			b, err = json.Marshal(r.req)
+			require_NoError(t, err)
+		}
+		require_NoError(t, nc.PublishRequest(r.subj, "reply", b))
+	}
+
+	// Wait for the meta leader to apply all requests, so they're all part of the catchup.
+	mjs := c.leader().getJetStream()
+	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+		mjs.mu.RLock()
+		defer mjs.mu.RUnlock()
+		if mjs.streamAssignment(globalAccountName, "NEW") == nil ||
+			mjs.consumerAssignment(globalAccountName, "TEST", "NEW") == nil ||
+			mjs.streamAssignment(globalAccountName, "OLD") != nil ||
+			mjs.consumerAssignment(globalAccountName, "TEST", "OLD") != nil {
+			return errors.New("not applied yet")
+		}
+		return nil
+	})
+
+	for range 4 {
+		msg, err := sub.NextMsg(5 * time.Second)
+		require_NoError(t, err)
+		var resp ApiResponse
+		require_NoError(t, json.Unmarshal(msg.Data, &resp))
+		require_True(t, resp.Error == nil)
+	}
+}
+
 func TestJetStreamClusterMetaRecoveryRecreateStream(t *testing.T) {
 	test := func(t *testing.T, newStream bool) {
 		c := createJetStreamClusterExplicit(t, "R3S", 3)
