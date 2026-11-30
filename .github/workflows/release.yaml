@@ -3,6 +3,8 @@ on:
   push:
     tags:
       - v*
+      # ONREZA prereleases use separately qualified archives and provenance.
+      - '!v*-onreza.*'
 
 permissions:
   contents: read

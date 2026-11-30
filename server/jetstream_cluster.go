@@ -9316,9 +9316,9 @@ func (js *jetStream) applyConsumerMsgOpLocked(o *consumer, buf []byte) (afterUnl
 			return nil, err
 		}
 		// A lookup failure rejects the reset, but must not fail application of the committed entry.
-		recalcPending, resetErr := o.resetLocalStartingSeq(sseq)
-		if resetErr == nil && o.store != nil {
-			o.store.Reset(sseq - 1)
+		recalcPending, storeFailed, resetErr := o.resetLocalStartingSeq(sseq)
+		if storeFailed {
+			return nil, resetErr
 		}
 		// Cleanup messages that lost interest, once our lock is released.
 		var checkInterest func()

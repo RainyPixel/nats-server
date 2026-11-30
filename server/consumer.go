@@ -1490,7 +1490,10 @@ func (mset *stream) addConsumerWithAssignmentAndMode(config *ConsumerConfig, ona
 	mset.mu.Unlock()
 
 	if config.Sourcing && standalone {
-		o.resetStartingSeq(0, _EMPTY_, false, false)
+		if _, _, err := o.resetStartingSeq(0, _EMPTY_, false, false); err != nil {
+			_ = o.stop()
+			return nil, NewJSConsumerStoreFailedError(err)
+		}
 	}
 	if config.Direct || standalone {
 		o.setLeader(true, 0)
@@ -2780,7 +2783,9 @@ func (o *consumer) updateConfig(cfg *ConsumerConfig) error {
 	o.cfg = *cfg
 
 	if cfg.Sourcing && (!o.srv.JetStreamIsClustered() && o.srv.standAloneMode()) {
-		o.resetStartingSeqLocked(0, _EMPTY_, false, false)
+		if _, _, err := o.resetStartingSeqLocked(0, _EMPTY_, false, false); err != nil {
+			return err
+		}
 	}
 	if updatedFilters {
 		// Cleanup messages that lost interest.
@@ -3018,7 +3023,7 @@ VALID:
 		}
 		return seq, false, nil
 	}
-	recalcPending, err := o.resetLocalStartingSeq(seq)
+	recalcPending, _, err := o.resetLocalStartingSeq(seq)
 	if err != nil {
 		if reply == _EMPTY_ {
 			o.srv.Warnf("Consumer '%s > %s > %s' reset failed: %v", o.acc.Name, o.stream, o.name, err)
@@ -3026,7 +3031,6 @@ VALID:
 		return 0, false, err
 	}
 	if o.store != nil {
-		o.store.Reset(seq - 1)
 		// Cleanup messages that lost interest.
 		if o.retention == InterestPolicy {
 			if mset := o.mset; mset != nil {
@@ -3046,9 +3050,11 @@ VALID:
 }
 
 // Lock should be held.
-func (o *consumer) resetLocalStartingSeq(seq uint64) (bool, error) {
-	recalcPending := o.sseq != seq || len(o.pending) > 0
-	if o.cfg.DeliverPolicy == DeliverLastPerSubject && o.mset != nil {
+func (o *consumer) resetLocalStartingSeq(seq uint64) (recalcPending, storeFailed bool, err error) {
+	recalcPending = o.sseq != seq || len(o.pending) > 0
+	lastPerSubject := o.cfg.DeliverPolicy == DeliverLastPerSubject && o.mset != nil
+	var lss *lastSeqSkipList
+	if lastPerSubject {
 		// Rebuild the last-per-subject snapshot, excluding subjects below the reset point.
 		filters := o.cfg.FilterSubjects
 		if len(filters) == 0 {
@@ -3056,17 +3062,26 @@ func (o *consumer) resetLocalStartingSeq(seq uint64) (bool, error) {
 		}
 		seqs, err := o.mset.store.MultiLastSeqs(filters, 0, 0)
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 		start, _ := slices.BinarySearch(seqs, seq)
-		if o.lss = nil; start < len(seqs) {
+		if start < len(seqs) {
 			if start > 0 {
 				// Don't hold onto underlying array capacity in seqs since that
 				// could be a pretty big inaccessible range...
 				seqs = slices.Clone(seqs[start:])
 			}
-			o.lss = &lastSeqSkipList{resume: seqs[len(seqs)-1], seqs: seqs}
+			lss = &lastSeqSkipList{resume: seqs[len(seqs)-1], seqs: seqs}
 		}
+	}
+	// Prepare the last-per-subject snapshot first and persist the reset before changing delivery state.
+	if o.store != nil {
+		if err := o.store.Reset(seq - 1); err != nil {
+			return false, true, err
+		}
+	}
+	if lastPerSubject {
+		o.lss = lss
 		recalcPending = true
 	} else if recalcPending && seq == o.asflr+1 && o.isLeader() &&
 		(o.cfg.AckPolicy == AckAll || o.cfg.AckPolicy == AckFlowControl) {
@@ -3081,7 +3096,7 @@ func (o *consumer) resetLocalStartingSeq(seq uint64) (bool, error) {
 	o.sseq, o.dseq = seq, 1
 	o.adflr, o.asflr = o.dseq-1, o.sseq-1
 	o.ldt, o.lat = time.Time{}, time.Time{}
-	return recalcPending, nil
+	return recalcPending, false, nil
 }
 
 func (o *consumer) loopAndForwardProposals(node RaftNode, qch, pch chan struct{}, term uint64) {
